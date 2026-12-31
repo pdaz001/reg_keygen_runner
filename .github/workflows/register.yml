@@ -1,0 +1,86 @@
+name: KQS Runner Task
+run-name: KQS Runner Task (${{ inputs.task_id }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      task_id:
+        description: "服务端调度任务 ID（手动触发保持 manual）"
+        required: false
+        default: "manual"
+      count:
+        description: "本次处理数量（1-50）"
+        required: false
+        default: "3"
+      identity_mode:
+        description: "queue（排队）或 reuse（复用）"
+        required: false
+        default: "queue"
+      identity_id:
+        description: "reuse 模式必填：条目 ID（数字）"
+        required: false
+        default: ""
+      egress_node:
+        description: "出口节点"
+        required: false
+        default: "gha"
+concurrency:
+  group: kqs-runner-task
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      KQS_OPS_API_URL: ${{ secrets.KQS_OPS_API_URL }}
+      KQS_OPS_AUTOMATION_TOKEN: ${{ secrets.KQS_OPS_AUTOMATION_TOKEN }}
+      INPUT_COUNT: ${{ github.event.inputs.count || '3' }}
+      INPUT_MODE: ${{ github.event.inputs.identity_mode || 'queue' }}
+      INPUT_IDENTITY_ID: ${{ github.event.inputs.identity_id || '' }}
+      INPUT_NODE: ${{ github.event.inputs.egress_node || 'gha' }}
+      INPUT_TASK_ID: ${{ github.event.inputs.task_id || '' }}
+    steps:
+      - name: Validate secrets and inputs
+        run: |
+          set -euo pipefail
+          [ -n "$KQS_OPS_API_URL" ] || { echo "missing secret KQS_OPS_API_URL"; exit 1; }
+          [ -n "$KQS_OPS_AUTOMATION_TOKEN" ] || { echo "missing secret KQS_OPS_AUTOMATION_TOKEN"; exit 1; }
+          case "$INPUT_COUNT" in ''|*[!0-9]*) echo "count must be numeric"; exit 1;; esac
+          [ "$INPUT_COUNT" -ge 1 ] && [ "$INPUT_COUNT" -le 50 ] || { echo "count must be 1..50"; exit 1; }
+          case "$INPUT_MODE" in queue|reuse) ;; *) echo "identity_mode must be queue or reuse"; exit 1;; esac
+          if [ "$INPUT_MODE" = "reuse" ] && [ -z "$INPUT_IDENTITY_ID" ]; then echo "identity_id required for reuse"; exit 1; fi
+      - name: Fetch runner bundle from kqs-server
+        run: |
+          set -euo pipefail
+          API="${KQS_OPS_API_URL%/}"
+          DIR="$RUNNER_TEMP/kqs-runner"
+          mkdir -p "$DIR"
+          echo "DIR=$DIR" >> "$GITHUB_ENV"
+          curl -fsS "$API/automation/v1/runner/bundle" \
+            -H "Authorization: Bearer $KQS_OPS_AUTOMATION_TOKEN" -o "$DIR/bundle.tar.gz"
+          curl -fsS "$API/automation/v1/runner/config" \
+            -H "Authorization: Bearer $KQS_OPS_AUTOMATION_TOKEN" -o "$DIR/config.json"
+          tar xzf "$DIR/bundle.tar.gz" -C "$DIR"
+          chmod +x "$DIR/register_runner.py"
+          echo "bundle sha256: $(sha256sum "$DIR/bundle.tar.gz" | cut -d' ' -f1)"
+          cat "$DIR/config.json"
+      - name: Run task
+        run: |
+          set -euo pipefail
+          API="${KQS_OPS_API_URL%/}"
+          cd "$DIR"
+          ARGS=(--api "$API" --token "$KQS_OPS_AUTOMATION_TOKEN" --count "$INPUT_COUNT" --mode "$INPUT_MODE" --node "$INPUT_NODE" --task-id "$INPUT_TASK_ID" --out "$GITHUB_WORKSPACE/summary.json")
+          if [ -n "$INPUT_IDENTITY_ID" ]; then ARGS+=(--identity-id "$INPUT_IDENTITY_ID"); fi
+          python3 register_runner.py "${ARGS[@]}"
+      - name: Upload sanitized summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kqs-runner-summary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: summary.json
+          if-no-files-found: ignore
+          retention-days: 7
