@@ -1,0 +1,74 @@
+name: kqs-runner
+run-name: KQS Game Runner (${{ inputs.task_id || 'manual' }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      task_id:
+        description: "服务端调度任务 ID（手动触发保持 manual）"
+        required: false
+        default: "manual"
+      max_jobs:
+        description: "本次 Runner 最多执行任务数（建议 1-10）"
+        required: false
+        default: "4"
+      max_runtime_sec:
+        description: "最长运行秒数（须低于 job 30 分钟超时）"
+        required: false
+        default: "1200"
+      job_types:
+        description: "领取的任务类型列表"
+        required: false
+        default: "login_sync,switch_role,create_role,upgrade,level_to"
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      KQS_OPS_API_URL: ${{ secrets.KQS_OPS_API_URL }}
+      # 优先使用独立隔离的 KQS_GAME_RUNNER_TOKEN，未配置时回退 KQS_OPS_AUTOMATION_TOKEN
+      KQS_GAME_RUNNER_TOKEN: ${{ secrets.KQS_GAME_RUNNER_TOKEN || secrets.KQS_OPS_AUTOMATION_TOKEN }}
+      KQS_RUNNER_EGRESS_NODE: gha
+      INPUT_MAX_JOBS: ${{ inputs.max_jobs || '4' }}
+      INPUT_MAX_RUNTIME_SEC: ${{ inputs.max_runtime_sec || '1200' }}
+      INPUT_JOB_TYPES: ${{ inputs.job_types || 'login_sync,switch_role,create_role,upgrade,level_to' }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Download and verify latest active bundle from kqs-server
+        run: |
+          set -euo pipefail
+          [ -n "$KQS_OPS_API_URL" ] || { echo "missing secret KQS_OPS_API_URL"; exit 1; }
+          [ -n "$KQS_GAME_RUNNER_TOKEN" ] || { echo "missing secret KQS_GAME_RUNNER_TOKEN"; exit 1; }
+          API="${KQS_OPS_API_URL%/}"
+          mkdir -p bundle && cd bundle
+          curl -fsSL -D headers.txt \
+            -H "Authorization: Bearer $KQS_GAME_RUNNER_TOKEN" \
+            "$API/automation/v1/game/bundle/latest" -o bundle.tar.gz
+          EXPECTED_SHA=$(awk 'BEGIN{IGNORECASE=1} /^x-kqs-bundle-sha256:/ {gsub(/\r/,"",$2); print tolower($2)}' headers.txt | tail -n1)
+          ACTUAL_SHA=$(sha256sum bundle.tar.gz | awk '{print tolower($1)}')
+          echo "bundle sha256: $ACTUAL_SHA"
+          if [ -n "$EXPECTED_SHA" ]; then
+            [ "$EXPECTED_SHA" = "$ACTUAL_SHA" ] || { echo "SHA256 mismatch: expected=$EXPECTED_SHA actual=$ACTUAL_SHA"; exit 1; }
+            echo "bundle SHA256 verified OK"
+          else
+            echo "ERROR: server did not return X-KQS-Bundle-SHA256 header" >&2
+            exit 1
+          fi
+          tar xzf bundle.tar.gz
+      - name: Run kqs_runner agent
+        run: |
+          set -euo pipefail
+          cd bundle
+          python3.12 -m kqs_runner agent \
+            --server "$KQS_OPS_API_URL" \
+            --token "$KQS_GAME_RUNNER_TOKEN" \
+            --once \
+            --max-jobs "$INPUT_MAX_JOBS" \
+            --max-runtime-sec "$INPUT_MAX_RUNTIME_SEC" \
+            --job-types "$INPUT_JOB_TYPES"
